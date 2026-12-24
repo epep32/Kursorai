@@ -2,6 +2,11 @@
 // Command Rust: start_agent, stop_agent, confirm_action, minimize_window, close_window.
 // Event Rust: "kursorai-status", "kursorai-confirm".
 
+// GIF lucu di bawah log (base64 lokal, jalan offline).
+// Dipasang paling awal, sebelum akses __TAURI__, biar tetap tampil
+// walau dibuka di luar Tauri.
+document.getElementById("funnyGif").src = window.KURSORAI_FUNNY_GIF || "";
+
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -25,8 +30,6 @@ const els = {
 
 const LS = { key: "kursorai.apiKey", model: "kursorai.model", confirm: "kursorai.confirm", ignore: "kursorai.ignoreUserInput" };
 
-// GIF lucu di bawah log (base64 lokal, jalan offline).
-$("funnyGif").src = window.KURSORAI_FUNNY_GIF || "";
 let running = false;
 
 // --- muat + simpan pengaturan di localStorage ---
