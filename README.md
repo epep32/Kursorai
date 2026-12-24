@@ -1,0 +1,112 @@
+# KursorAI
+
+Agen desktop Windows ringan mirip DeskDive/Skydive: floating bar
+always-on-top (Tauri v2 + Rust). Tulis perintah, Gemini melihat
+screenshot layar, lalu menggerakkan kursor, mengklik, dan mengetik
+untukmu — satu aksi per langkah, maksimal 20 langkah.
+
+Palet UI hanya 4 warna: `#0F172A` (latar), `#1E293B` (panel/input),
+`#38BDF8` (aksen), `#FFFFFF` (teks/ikon).
+
+## Cara pakai
+
+1. Download `KursorAI-Setup.exe` (installer, tanpa hak admin) atau
+   `KursorAI.exe` (portable) dari halaman Releases.
+2. Isi **API Key Gemini** (dari Google AI Studio). Key disimpan lokal
+   di `localStorage` aplikasi, tidak dikirim ke mana-mana selain
+   header `x-goog-api-key` ke Google.
+3. **Model ID** default `gemini-3.5-flash-lite`, bisa diganti model
+   Gemini lain yang mendukung gambar + JSON terstruktur.
+4. Tulis perintah, misalnya: `buka Notepad lalu ketik halo dunia`.
+5. Klik **Jalankan** (atau Ctrl+Enter). Status tiap langkah tampil di
+   bar bawah.
+6. Berhenti kapan saja: tombol **Stop** atau tombol **Esc** (saat
+   jendela KursorAI fokus).
+
+### Confirm before click
+
+Toggle ini **aktif secara bawaan**: setiap klik / double-click /
+klik kanan yang direncanakan Gemini menunggu persetujuanmu di UI
+(Setujui klik / Tolak). Menolak menghentikan loop. Matikan toggle
+hanya kalau kamu benar-benar percaya perintahnya dan siap mengawasi.
+
+## Cara kerja
+
+- Screenshot monitor utama diambil dengan crate `xcap`, diperkecil
+  maks. lebar 1280px, dikompres JPEG, dikirim base64 sebagai
+  `inlineData` ke
+  `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
+  (crate `reqwest`, header `x-goog-api-key`).
+- Balasan dipaksa JSON terstruktur lewat
+  `generationConfig.responseMimeType: "application/json"` +
+  `responseSchema`: `action` (`click`, `double_click`, `right_click`,
+  `type`, `press_enter`, `done`), koordinat desimal `x`/`y`
+  (0.0–1.0), `text`, dan `reason` singkat. Riwayat 8 aksi terakhir
+  ikut dikirim supaya Gemini tidak mengulang langkah yang sama.
+- Aksi dieksekusi crate `enigo` (gerak kursor, klik kiri/kanan,
+  ketik teks, Enter). Ada jeda 0,9 detik antar aksi.
+
+## Peringatan keamanan otomasi
+
+- **Agen ini benar-benar mengendalikan mouse dan keyboard-mu.**
+  Model bisa salah klik. Awasi selalu, terutama perintah yang
+  menyentuh file, akun, pembayaran, atau pengaturan sistem.
+- Screenshot layar dikirim ke Google Gemini. Jangan jalankan saat
+  layar menampilkan password, data pribadi, atau dokumen rahasia.
+- API key tersimpan di `localStorage` WebView (tidak terenkripsi).
+  Jangan pakai key yang sama dengan produksi; buat key khusus dan
+  batasi kuotanya di Google AI Studio.
+- Prompt sistem melarang klik berbahaya, tapi itu bukan jaminan.
+  "Confirm before click" adalah pengaman utamanya.
+
+## Batasan yang diketahui
+
+- **Monitor utama saja.** Multi-monitor: klik hanya di monitor
+  utama; jendela di monitor lain tidak terlihat Gemini.
+- **Skala DPI:** koordinat dihitung dari piksel screenshot. Pada
+  scaling Windows 125%/150% umumnya tetap pas karena screenshot dan
+  klik sama-sama di ruang piksel fisik, tapi aplikasi lama yang
+  tidak DPI-aware bisa meleset beberapa piksel.
+- Esc hanya bekerja saat jendela KursorAI fokus (bukan global
+  hotkey). Kalau fokus sedang di aplikasi lain, klik bar KursorAI
+  dulu lalu tekan Esc, atau pakai tombol Stop. Loop juga berhenti
+  sendiri setelah 20 langkah.
+- Jendela KursorAI ikut ter-screenshot (dia always-on-top), jadi
+  Gemini melihat bar-nya sendiri di layar. Geser bar ke pojok yang
+  tidak menutupi target.
+- Aplikasi yang berjalan sebagai Administrator tidak bisa diklik
+  KursorAI biasa (isolasi hak Windows/UIPI).
+
+## Build sendiri
+
+Butuh Rust stable, Node 20, dan WebView2 Runtime.
+
+```powershell
+npm install
+python scripts/make_icon.py
+npm run tauri dev     # jalan untuk pengembangan
+npm run tauri build   # installer NSIS di src-tauri/target/release/bundle
+```
+
+## Push ke GitHub + build otomatis
+
+Repo ini menyertakan `.github/workflows/build.yml`: setiap push ke
+`main` (atau run manual dari tab Actions) akan mengompilasi di
+`windows-latest`, membuat ikon default, lalu menerbitkan Release
+berisi `KursorAI-Setup.exe` dan `KursorAI.exe` (full release,
+otomatis jadi "latest").
+
+```powershell
+git init
+git add .
+git commit -m "kursorai v0.1.0"
+git branch -M main
+git remote add origin https://github.com/<username>/kursorai.git
+git push -u origin main
+```
+
+(Buat dulu repo kosong bernama `kursorai` di GitHub, tanpa README.)
+
+## Lisensi
+
+MIT © 2026 epep32 (Alvino). Lihat [LICENSE](LICENSE).

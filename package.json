@@ -1,0 +1,1 @@
+{"description":"KursorAI — agen desktop Windows ringan: Gemini melihat layar, menggerakkan kursor, klik, dan mengetik.","devDependencies":{"@tauri-apps/cli":"^2"},"name":"kursorai","private":true,"scripts":{"build":"tauri build","dev":"tauri dev","tauri":"tauri"},"version":"0.1.0"}

@@ -1,0 +1,514 @@
+//! KursorAI — agen desktop Windows ringan (Tauri v2 + Rust).
+//!
+//! Alur loop (maks 20 langkah):
+//! 1. Screenshot monitor utama (xcap) -> JPEG base64.
+//! 2. Kirim ke Gemini `generateContent` (reqwest, header `x-goog-api-key`)
+//!    dengan `responseMimeType: application/json` + `responseSchema`,
+//!    sehingga balasan selalu JSON terstruktur satu aksi.
+//! 3. Eksekusi aksi (enigo): click / double_click / right_click /
+//!    type / press_enter / done.
+//! 4. Ulangi sampai Gemini bilang `done`, langkah habis, atau user
+//!    menekan Stop / Esc.
+//!
+//! Keamanan:
+//! - `stop` (AtomicBool) dicek sebelum & sesudah request dan sebelum aksi.
+//! - Toggle "Confirm before click": klik menunggu persetujuan user di UI;
+//!   ditolak = loop berhenti.
+//! - API key tidak pernah ditulis ke log / pesan error.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::oneshot;
+
+const MAX_STEPS: u32 = 20;
+const STEP_DELAY: Duration = Duration::from_millis(900);
+const MAX_SCREENSHOT_WIDTH: u32 = 1280;
+
+// ---------------------------------------------------------------- state
+
+#[derive(Default)]
+struct AgentState {
+    running: AtomicBool,
+    stop: AtomicBool,
+    /// Saluran jawaban konfirmasi klik yang sedang ditunggu (kalau ada).
+    pending_confirm: Mutex<Option<oneshot::Sender<bool>>>,
+}
+
+impl AgentState {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+    fn resolve_confirm(&self, approved: bool) {
+        if let Ok(mut slot) = self.pending_confirm.lock() {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(approved);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- event
+
+fn emit_status(app: &AppHandle, state: &str, message: String) {
+    let _ = app.emit(
+        "kursorai-status",
+        json!({ "state": state, "message": message }),
+    );
+}
+
+// ---------------------------------------------------------------- aksi
+
+#[derive(Debug, Deserialize)]
+struct AgentAction {
+    action: String,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl AgentAction {
+    fn is_click(&self) -> bool {
+        matches!(self.action.as_str(), "click" | "double_click" | "right_click")
+    }
+    fn describe(&self) -> String {
+        match self.action.as_str() {
+            "click" | "double_click" | "right_click" => format!(
+                "{} di ({:.2}, {:.2})",
+                self.action,
+                self.x.unwrap_or(0.5),
+                self.y.unwrap_or(0.5)
+            ),
+            "type" => format!("mengetik \"{}\"", self.text.clone().unwrap_or_default()),
+            "press_enter" => "menekan Enter".to_string(),
+            "done" => "selesai".to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// Screenshot monitor utama -> (jpeg_base64, lebar_px, tinggi_px, asal_x, asal_y).
+/// Koordinat klik dihitung dari ukuran gambar asli, bukan gambar yang
+/// diperkecil untuk dikirim ke Gemini.
+fn capture_screen() -> Result<(String, u32, u32, i32, i32), String> {
+    let monitors = xcap::Monitor::all().map_err(|e| format!("gagal membaca daftar monitor: {e}"))?;
+    let monitor = monitors
+        .into_iter()
+        .find(|m| m.is_primary().unwrap_or(false))
+        .ok_or_else(|| "monitor utama tidak ditemukan".to_string())?;
+
+    let origin_x = monitor.x().unwrap_or(0);
+    let origin_y = monitor.y().unwrap_or(0);
+    let shot = monitor
+        .capture_image()
+        .map_err(|e| format!("gagal mengambil screenshot: {e}"))?;
+    let (w, h) = (shot.width(), shot.height());
+
+    // Perkecil secukupnya supaya payload ke Gemini ringan, rasio tetap.
+    let mut img = image::DynamicImage::ImageRgba8(shot);
+    if w > MAX_SCREENSHOT_WIDTH {
+        let new_h = ((h as u64 * MAX_SCREENSHOT_WIDTH as u64) / w as u64).max(1) as u32;
+        img = img.resize(
+            MAX_SCREENSHOT_WIDTH,
+            new_h,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let rgb = img.to_rgb8();
+    let mut jpeg: Vec<u8> = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 70);
+    encoder
+        .encode_image(&rgb)
+        .map_err(|e| format!("gagal mengompres screenshot jadi JPEG: {e}"))?;
+
+    Ok((STANDARD.encode(&jpeg), w, h, origin_x, origin_y))
+}
+
+/// Eksekusi satu aksi mouse/keyboard. Jalan di thread blocking.
+fn perform_action(action: &AgentAction, screen: (u32, u32, i32, i32)) -> Result<(), String> {
+    let (w, h, origin_x, origin_y) = screen;
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| format!("gagal menyiapkan kontrol kursor/keyboard: {e}"))?;
+
+    let point = |a: &AgentAction| -> (i32, i32) {
+        // Koordinat desimal 0.0..=1.0 dari Gemini, di-clamp defensif.
+        let fx = a.x.unwrap_or(0.5).clamp(0.0, 1.0);
+        let fy = a.y.unwrap_or(0.5).clamp(0.0, 1.0);
+        (
+            origin_x + (fx * (w.saturating_sub(1)) as f64).round() as i32,
+            origin_y + (fy * (h.saturating_sub(1)) as f64).round() as i32,
+        )
+    };
+
+    match action.action.as_str() {
+        "click" | "double_click" | "right_click" => {
+            let (px, py) = point(action);
+            enigo
+                .move_mouse(px, py, Coordinate::Abs)
+                .map_err(|e| format!("gagal menggerakkan kursor: {e}"))?;
+            std::thread::sleep(Duration::from_millis(180));
+            let button = if action.action == "right_click" {
+                Button::Right
+            } else {
+                Button::Left
+            };
+            enigo
+                .button(button, Direction::Click)
+                .map_err(|e| format!("gagal klik: {e}"))?;
+            if action.action == "double_click" {
+                std::thread::sleep(Duration::from_millis(120));
+                enigo
+                    .button(Button::Left, Direction::Click)
+                    .map_err(|e| format!("gagal klik kedua: {e}"))?;
+            }
+        }
+        "type" => {
+            let text = action.text.clone().unwrap_or_default();
+            if !text.is_empty() {
+                enigo
+                    .text(&text)
+                    .map_err(|e| format!("gagal mengetik teks: {e}"))?;
+            }
+        }
+        "press_enter" => {
+            enigo
+                .key(Key::Return, Direction::Click)
+                .map_err(|e| format!("gagal menekan Enter: {e}"))?;
+        }
+        "done" => {}
+        other => return Err(format!("aksi tidak dikenal dari Gemini: {other}")),
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- gemini
+
+fn action_schema() -> Value {
+    json!({
+        "type": "OBJECT",
+        "properties": {
+            "action": {
+                "type": "STRING",
+                "enum": ["click", "double_click", "right_click", "type", "press_enter", "done"]
+            },
+            "x": { "type": "NUMBER" },
+            "y": { "type": "NUMBER" },
+            "text": { "type": "STRING" },
+            "reason": { "type": "STRING" }
+        },
+        "required": ["action", "reason"],
+        "propertyOrdering": ["action", "x", "y", "text", "reason"]
+    })
+}
+
+async fn ask_gemini(
+    client: &reqwest::Client,
+    api_key: &str,
+    model: &str,
+    command: &str,
+    history: &[String],
+    jpeg_base64: &str,
+    step: u32,
+) -> Result<AgentAction, String> {
+    let history_text = if history.is_empty() {
+        "belum ada aksi sebelumnya.".to_string()
+    } else {
+        history.join("\n")
+    };
+    let prompt = format!(
+        "Kamu adalah agen yang mengendalikan komputer Windows lewat screenshot ini.\n\
+         Perintah pengguna: \"{command}\"\n\
+         Ini langkah {step} dari maksimal {MAX_STEPS}.\n\
+         Riwayat aksi sebelumnya:\n{history_text}\n\n\
+         Tentukan SATU aksi berikutnya yang paling tepat:\n\
+         - click / double_click / right_click: isi x dan y sebagai desimal 0.0 sampai 1.0 \
+         (0,0 = pojok kiri atas layar, 1,1 = pojok kanan bawah), arahkan ke tengah elemen target.\n\
+         - type: isi text dengan teks yang harus diketik di kolom yang sedang fokus.\n\
+         - press_enter: tekan tombol Enter.\n\
+         - done: perintah sudah selesai, atau tidak bisa dilanjutkan dengan aman.\n\
+         Isi reason singkat dalam bahasa Indonesia. Jangan mengklik hal berbahaya, \
+         jangan menghapus file, dan jangan menyetujui pembayaran/izin apa pun."
+    );
+
+    let body = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "text": prompt },
+                { "inlineData": { "mimeType": "image/jpeg", "data": jpeg_base64 } }
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+            "responseSchema": action_schema()
+        }
+    });
+
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    );
+    let response = client
+        .post(&url)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("gagal menghubungi Gemini (cek koneksi internet): {e}"))?;
+
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|e| format!("gagal membaca balasan Gemini: {e}"))?;
+
+    if !status.is_success() {
+        // Potongan body saja, tanpa API key (key hanya ada di header).
+        let snippet: String = text.chars().take(300).collect();
+        return Err(format!(
+            "Gemini menolak permintaan (HTTP {}). Periksa API key dan nama model \"{model}\". Detail: {snippet}",
+            status.as_u16()
+        ));
+    }
+
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("balasan Gemini bukan JSON yang valid: {e}"))?;
+    let answer = parsed
+        .pointer("/candidates/0/content/parts/0/text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            "Gemini tidak memberi jawaban aksi (mungkin terblokir filter keamanan). \
+             Coba perintah lain."
+                .to_string()
+        })?;
+
+    // Parse defensif: buang pagar kode ```json kalau model tetap menambahkannya.
+    let cleaned = answer
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let mut action: AgentAction = serde_json::from_str(cleaned)
+        .map_err(|e| format!("format aksi dari Gemini tidak sesuai skema: {e}"))?;
+    if let Some(x) = action.x {
+        action.x = Some(x.clamp(0.0, 1.0));
+    }
+    if let Some(y) = action.y {
+        action.y = Some(y.clamp(0.0, 1.0));
+    }
+    Ok(action)
+}
+
+// ---------------------------------------------------------------- command
+
+#[tauri::command]
+async fn start_agent(
+    app: AppHandle,
+    state: State<'_, AgentState>,
+    api_key: String,
+    model: String,
+    command: String,
+    confirm_before_click: bool,
+) -> Result<(), String> {
+    if state.running.swap(true, Ordering::SeqCst) {
+        return Err("agen sedang berjalan, tekan Stop dulu".to_string());
+    }
+    state.stop.store(false, Ordering::SeqCst);
+
+    let result = run_loop(&app, &state, &api_key, &model, &command, confirm_before_click).await;
+
+    state.running.store(false, Ordering::SeqCst);
+    state.resolve_confirm(false);
+    match &result {
+        Ok(()) => {}
+        Err(msg) if msg == "__stopped__" => {
+            emit_status(&app, "stopped", "dihentikan oleh pengguna.".to_string());
+            return Ok(());
+        }
+        Err(msg) => {
+            emit_status(&app, "error", format!("berhenti karena error: {msg}"));
+            return Err(msg.clone());
+        }
+    }
+    Ok(())
+}
+
+async fn run_loop(
+    app: &AppHandle,
+    state: &AgentState,
+    api_key: &str,
+    model: &str,
+    command: &str,
+    confirm_before_click: bool,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("gagal menyiapkan klien HTTP: {e}"))?;
+    let mut history: Vec<String> = Vec::new();
+
+    for step in 1..=MAX_STEPS {
+        if state.stopped() {
+            return Err("__stopped__".to_string());
+        }
+        emit_status(
+            app,
+            "running",
+            format!("langkah {step}/{MAX_STEPS}: melihat layar…"),
+        );
+
+        let (jpeg, w, h, ox, oy) = tauri::async_runtime::spawn_blocking(capture_screen)
+            .await
+            .map_err(|e| format!("thread screenshot gagal: {e}"))??;
+
+        if state.stopped() {
+            return Err("__stopped__".to_string());
+        }
+        let action = ask_gemini(&client, api_key, model, command, &history, &jpeg, step).await?;
+        if state.stopped() {
+            return Err("__stopped__".to_string());
+        }
+
+        let reason = action.reason.clone().unwrap_or_default();
+        emit_status(
+            app,
+            "running",
+            format!("langkah {step}/{MAX_STEPS}: {} — {reason}", action.describe()),
+        );
+
+        if action.action == "done" {
+            emit_status(
+                app,
+                "done",
+                format!("selesai di langkah {step}. {reason}"),
+            );
+            return Ok(());
+        }
+
+        if confirm_before_click && action.is_click() {
+            let (tx, rx) = oneshot::channel::<bool>();
+            {
+                let mut slot = state
+                    .pending_confirm
+                    .lock()
+                    .map_err(|_| "state konfirmasi terkunci".to_string())?;
+                *slot = Some(tx);
+            }
+            let _ = app.emit(
+                "kursorai-confirm",
+                json!({
+                    "step": step,
+                    "action": action.action,
+                    "x": action.x,
+                    "y": action.y,
+                    "reason": reason,
+                }),
+            );
+            emit_status(
+                app,
+                "running",
+                format!("menunggu persetujuan klik langkah {step}…"),
+            );
+            let approved = rx.await.unwrap_or(false);
+            if !approved || state.stopped() {
+                return Err("__stopped__".to_string());
+            }
+        }
+
+        if state.stopped() {
+            return Err("__stopped__".to_string());
+        }
+        let action_for_thread = AgentAction {
+            action: action.action.clone(),
+            x: action.x,
+            y: action.y,
+            text: action.text.clone(),
+            reason: action.reason.clone(),
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            perform_action(&action_for_thread, (w, h, ox, oy))
+        })
+        .await
+        .map_err(|e| format!("thread aksi gagal: {e}"))??;
+
+        history.push(format!("langkah {step}: {}", action.describe()));
+        if history.len() > 8 {
+            history.remove(0);
+        }
+
+        // Jeda antar aksi supaya UI target sempat bereaksi;
+        // tetap responsif terhadap Stop.
+        let mut waited = Duration::ZERO;
+        while waited < STEP_DELAY {
+            if state.stopped() {
+                return Err("__stopped__".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += Duration::from_millis(50);
+        }
+    }
+
+    emit_status(
+        app,
+        "done",
+        format!("berhenti: batas {MAX_STEPS} langkah tercapai. Perintah mungkin belum tuntas."),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_agent(state: State<'_, AgentState>) {
+    state.stop.store(true, Ordering::SeqCst);
+    // Bangunkan loop yang sedang menunggu konfirmasi klik.
+    state.resolve_confirm(false);
+}
+
+#[tauri::command]
+fn confirm_action(state: State<'_, AgentState>, approved: bool) {
+    if !approved {
+        state.stop.store(true, Ordering::SeqCst);
+    }
+    state.resolve_confirm(approved);
+}
+
+#[tauri::command]
+fn minimize_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.minimize();
+    }
+}
+
+#[tauri::command]
+fn close_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.close();
+    }
+}
+
+// ---------------------------------------------------------------- entry
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AgentState::default())
+        .invoke_handler(tauri::generate_handler![
+            start_agent,
+            stop_agent,
+            confirm_action,
+            minimize_window,
+            close_window
+        ])
+        .run(tauri::generate_context!())
+        .expect("gagal menjalankan KursorAI");
+}
