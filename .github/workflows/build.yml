@@ -1,0 +1,63 @@
+name: build kursorai (.exe)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: bikin ikon default (stdlib python, tanpa pillow)
+        run: python scripts/make_icon.py
+      - name: pasang tauri cli
+        run: npm install
+      - name: build exe portable
+        run: npm run tauri build -- --no-bundle
+      - name: build installer nsis
+        run: npm run tauri build -- --bundles nsis
+      - name: siapkan artifact
+        shell: pwsh
+        run: |
+          Copy-Item src-tauri/target/release/kursorai.exe KursorAI.exe
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          Copy-Item $setup.FullName KursorAI-Setup.exe
+          Get-Item KursorAI.exe, KursorAI-Setup.exe | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kursorai-windows-exe
+          path: |
+            KursorAI.exe
+            KursorAI-Setup.exe
+      - name: terbitkan release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0-${{ github.run_number }}
+          name: KursorAI v0.1.0 (build ${{ github.run_number }})
+          prerelease: false
+          make_latest: true
+          body: |
+            KursorAI — agen desktop Windows ringan (Tauri v2 + Rust).
+            Tulis perintah, Gemini melihat screenshot layar lalu
+            menggerakkan kursor, mengklik, dan mengetik untukmu.
+
+            - `KursorAI-Setup.exe` — installer Windows (disarankan),
+              tanpa hak admin. Butuh WebView2 Runtime (biasanya sudah
+              ada di Windows 10/11; installer mengunduhnya kalau belum).
+            - `KursorAI.exe` — versi portable, tanpa instal.
+
+            Perlu API Key Gemini sendiri (diisi di aplikasi, disimpan
+            lokal di localStorage). Aktifkan "Confirm before click"
+            untuk pemakaian aman; tombol Stop / Esc menghentikan agen.
+          files: |
+            KursorAI-Setup.exe
+            KursorAI.exe
