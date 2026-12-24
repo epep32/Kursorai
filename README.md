@@ -95,9 +95,20 @@ hanya kalau kamu benar-benar percaya perintahnya dan siap mengawasi.
 - Aplikasi yang berjalan sebagai Administrator tidak bisa diklik
   KursorAI biasa (isolasi hak Windows/UIPI).
 
-## Build sendiri
 
-Butuh Rust stable, Node 20, dan WebView2 Runtime.
+## Lisensi
+
+MIT © 2026 epep32 (Alvino). Lihat [LICENSE](LICENSE).
+
+## Cara build sendiri dan push ke GitHub (build otomatis)
+
+### Prasyarat
+
+- Rust stable (dari [rustup.rs](https://rustup.rs))
+- Node.js 20
+- WebView2 Runtime (biasanya sudah ada di Windows 10/11)
+
+### Build lokal
 
 ```powershell
 npm install
@@ -106,13 +117,9 @@ npm run tauri dev     # jalan untuk pengembangan
 npm run tauri build   # installer NSIS di src-tauri/target/release/bundle
 ```
 
-## Push ke GitHub + build otomatis
+### Push ke GitHub
 
-Repo ini menyertakan `.github/workflows/build.yml`: setiap push ke
-`main` (atau run manual dari tab Actions) akan mengompilasi di
-`windows-latest`, membuat ikon default, lalu menerbitkan Release
-berisi `KursorAI-Setup.exe` dan `KursorAI.exe` (full release,
-otomatis jadi "latest").
+Buat dulu repo kosong di GitHub (tanpa README), lalu:
 
 ```powershell
 git init
@@ -123,8 +130,12 @@ git remote add origin https://github.com/<username>/kursorai.git
 git push -u origin main
 ```
 
-(Buat dulu repo kosong bernama `kursorai` di GitHub, tanpa README.)
+### Build otomatis (GitHub Actions)
 
-## Lisensi
+Repo ini menyertakan `.github/workflows/build.yml`: setiap push ke
+`main` (atau run manual dari tab **Actions**) GitHub akan
+mengompilasi aplikasi di `windows-latest`, membuat ikon default,
+lalu menerbitkan Release berisi `KursorAI-Setup.exe` (installer)
+dan `KursorAI.exe` (portable), otomatis jadi release "latest".
 
-MIT © 2026 epep32 (Alvino). Lihat [LICENSE](LICENSE).
+Hasil build di-download dari halaman **Releases** repo GitHub-nya.
