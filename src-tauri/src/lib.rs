@@ -303,6 +303,8 @@ fn action_schema() -> Value {
 }
 
 async fn ask_gemini(
+    app: &AppHandle,
+    state: &AgentState,
     client: &reqwest::Client,
     api_key: &str,
     model: &str,
@@ -349,28 +351,78 @@ async fn ask_gemini(
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     );
-    let response = client
-        .post(&url)
-        .header("x-goog-api-key", api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("gagal menghubungi Gemini (cek koneksi internet): {e}"))?;
 
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("gagal membaca balasan Gemini: {e}"))?;
+    // Gemini kadang sibuk sesaat (429 kuota/rate, 500/503 server penuh,
+    // mis. "model experiencing high demand"). Coba lagi maks 4 percobaan
+    // dengan jeda bertingkat; jeda bisa diinterupsi Stop.
+    const MAX_ATTEMPTS: u32 = 4;
+    const RETRY_DELAYS: [Duration; 3] = [
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ];
+    let mut attempt: u32 = 0;
+    let text = loop {
+        attempt += 1;
+        if state.stopped() {
+            return Err("__stopped__".to_string());
+        }
+        let response = client
+            .post(&url)
+            .header("x-goog-api-key", api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("gagal menghubungi Gemini (cek koneksi internet): {e}"))?;
 
-    if !status.is_success() {
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| format!("gagal membaca balasan Gemini: {e}"))?;
+
+        if status.is_success() {
+            break text;
+        }
+
+        let code = status.as_u16();
+        let retryable = matches!(code, 429 | 500 | 503);
+        if retryable && attempt < MAX_ATTEMPTS {
+            let delay = RETRY_DELAYS[(attempt - 1) as usize];
+            emit_status(
+                app,
+                "running",
+                format!(
+                    "gemini sibuk ({code}), coba lagi {}/{MAX_ATTEMPTS} dalam {} detik…",
+                    attempt + 1,
+                    delay.as_secs()
+                ),
+            );
+            // Jeda bertingkat, dicek Stop tiap 100 ms supaya responsif.
+            let mut waited = Duration::ZERO;
+            while waited < delay {
+                if state.stopped() {
+                    return Err("__stopped__".to_string());
+                }
+                let tick = Duration::from_millis(100).min(delay - waited);
+                tokio::time::sleep(tick).await;
+                waited += tick;
+            }
+            continue;
+        }
+
         // Potongan body saja, tanpa API key (key hanya ada di header).
         let snippet: String = text.chars().take(300).collect();
+        if retryable {
+            return Err(format!(
+                "Gemini masih sibuk (HTTP {code}) setelah {MAX_ATTEMPTS} percobaan. \
+                 Tunggu sebentar lalu coba lagi, atau ganti model. Detail: {snippet}"
+            ));
+        }
         return Err(format!(
-            "Gemini menolak permintaan (HTTP {}). Periksa API key dan nama model \"{model}\". Detail: {snippet}",
-            status.as_u16()
+            "Gemini menolak permintaan (HTTP {code}). Periksa API key dan nama model \"{model}\". Detail: {snippet}"
         ));
-    }
+    };
 
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|e| format!("balasan Gemini bukan JSON yang valid: {e}"))?;
@@ -473,7 +525,7 @@ async fn run_loop(
         if state.stopped() {
             return Err("__stopped__".to_string());
         }
-        let action = ask_gemini(&client, api_key, model, command, &history, &jpeg, step).await?;
+        let action = ask_gemini(app, state, &client, api_key, model, command, &history, &jpeg, step).await?;
         if state.stopped() {
             return Err("__stopped__".to_string());
         }

@@ -63,6 +63,10 @@ hanya kalau kamu benar-benar percaya perintahnya dan siap mengawasi.
   ikut dikirim supaya Gemini tidak mengulang langkah yang sama.
 - Aksi dieksekusi crate `enigo` (gerak kursor, klik kiri/kanan,
   ketik teks, Enter). Ada jeda 0,9 detik antar aksi.
+- Kalau Gemini sibuk sesaat (HTTP 429/500/503, mis. "model
+  experiencing high demand"), permintaan dicoba lagi otomatis
+  maks. 4 percobaan dengan jeda 2/5/10 detik. Tombol Stop tetap
+  bisa menghentikan selama jeda tunggu.
 
 ## Peringatan keamanan otomasi
 
