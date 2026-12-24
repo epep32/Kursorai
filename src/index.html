@@ -50,6 +50,15 @@
     <button id="btnStop" class="btn" disabled>Stop</button>
   </section>
 
+  <section class="row">
+    <label class="toggle" title="Blokir keyboard/mouse fisik selama agen jalan (input agen tetap jalan)">
+      <input id="ignoreUserInput" type="checkbox" />
+      <span class="track"><span class="thumb"></span></span>
+      <span>Abaikan keyboard/mouse pengguna</span>
+    </label>
+  </section>
+  <p class="hint">Selama blokir aktif, Stop/Esc fisik tidak bisa dipakai. Darurat: Ctrl+Alt+Del. Blokir dilepas saat konfirmasi klik &amp; saat agen berhenti.</p>
+
   <section id="confirmBox" class="confirm hidden" role="alertdialog" aria-live="polite">
     <p id="confirmText">Gemini mau klik. Setujui?</p>
     <div class="row">

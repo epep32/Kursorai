@@ -14,6 +14,13 @@
 //! - `stop` (AtomicBool) dicek sebelum & sesudah request dan sebelum aksi.
 //! - Toggle "Confirm before click": klik menunggu persetujuan user di UI;
 //!   ditolak = loop berhenti.
+//! - Toggle "Abaikan keyboard/mouse pengguna": selama loop jalan, input
+//!   fisik diblokir via `BlockInput` (user32) supaya keyboard yang
+//!   kepencet sendiri tidak mengganggu; input sintetis enigo tetap jalan.
+//!   Blokir dilepas sementara saat menunggu konfirmasi klik, dan selalu
+//!   dilepas di semua jalan keluar (RAII guard `Drop`). Selama blokir
+//!   aktif Stop/Esc fisik tidak bisa dipakai; jalan keluar darurat
+//!   Ctrl+Alt+Del (sistem melepas blokir) dan batas 20 langkah.
 //! - API key tidak pernah ditulis ke log / pesan error.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +68,89 @@ fn emit_status(app: &AppHandle, state: &str, message: String) {
         "kursorai-status",
         json!({ "state": state, "message": message }),
     );
+}
+
+// ------------------------------------------------- blokir input fisik
+
+/// `BlockInput` dari user32: memblokir keyboard/mouse FISIK supaya tidak
+/// sampai ke aplikasi. Input sintetis (SendInput, dipakai enigo) tetap
+/// jalan, jadi agen tetap bisa klik/ketik. Ctrl+Alt+Del selalu bisa
+/// menembus dan melepas blokir (dijamin sistem).
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn BlockInput(block: i32) -> i32;
+}
+
+#[cfg(windows)]
+fn block_input(block: bool) -> bool {
+    // SAFETY: FFI sederhana, satu argumen BOOL, tanpa pointer.
+    unsafe { BlockInput(if block { 1 } else { 0 }) != 0 }
+}
+
+#[cfg(not(windows))]
+fn block_input(_block: bool) -> bool {
+    false
+}
+
+/// Guard RAII untuk blokir input fisik. `Drop` melepas blokir di semua
+/// jalan keluar loop: done, stop, error, maks langkah, dan unwind panik.
+/// (Profil release memakai panic=abort; kalau proses mati, Windows
+/// melepas blokirnya sendiri.)
+struct InputBlock {
+    enabled: bool,
+    active: bool,
+    app: AppHandle,
+}
+
+impl InputBlock {
+    fn new(enabled: bool, app: AppHandle) -> Self {
+        Self { enabled, active: false, app }
+    }
+
+    /// Pasang blokir. Gagal = peringatan di log, loop lanjut tanpa blokir.
+    fn engage(&mut self) {
+        if !self.enabled || self.active {
+            return;
+        }
+        if block_input(true) {
+            self.active = true;
+            emit_status(
+                &self.app,
+                "running",
+                "input keyboard/mouse fisik diblokir selama agen jalan.                  Darurat: Ctrl+Alt+Del."
+                    .to_string(),
+            );
+        } else {
+            emit_status(
+                &self.app,
+                "running",
+                "peringatan: gagal memblokir input fisik, lanjut tanpa blokir."
+                    .to_string(),
+            );
+        }
+    }
+
+    fn disengage(&mut self) {
+        if self.active {
+            block_input(false);
+            self.active = false;
+            emit_status(
+                &self.app,
+                "running",
+                "blokir input fisik dilepas.".to_string(),
+            );
+        }
+    }
+}
+
+impl Drop for InputBlock {
+    fn drop(&mut self) {
+        if self.active {
+            block_input(false);
+            self.active = false;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- aksi
@@ -321,13 +411,14 @@ async fn start_agent(
     model: String,
     command: String,
     confirm_before_click: bool,
+    ignore_user_input: bool,
 ) -> Result<(), String> {
     if state.running.swap(true, Ordering::SeqCst) {
         return Err("agen sedang berjalan, tekan Stop dulu".to_string());
     }
     state.stop.store(false, Ordering::SeqCst);
 
-    let result = run_loop(&app, &state, &api_key, &model, &command, confirm_before_click).await;
+    let result = run_loop(&app, &state, &api_key, &model, &command, confirm_before_click, ignore_user_input).await;
 
     state.running.store(false, Ordering::SeqCst);
     state.resolve_confirm(false);
@@ -352,7 +443,13 @@ async fn run_loop(
     model: &str,
     command: &str,
     confirm_before_click: bool,
+    ignore_user_input: bool,
 ) -> Result<(), String> {
+    // Guard blokir input fisik: Drop-nya melepas blokir di semua
+    // jalan keluar fungsi ini (done/stop/error/maks langkah/panik).
+    let mut input_block = InputBlock::new(ignore_user_input, app.clone());
+    input_block.engage();
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
@@ -389,6 +486,7 @@ async fn run_loop(
         );
 
         if action.action == "done" {
+            input_block.disengage();
             emit_status(
                 app,
                 "done",
@@ -398,6 +496,8 @@ async fn run_loop(
         }
 
         if confirm_before_click && action.is_click() {
+            // Lepas blokir supaya user bisa klik Setujui/Tolak.
+            input_block.disengage();
             let (tx, rx) = oneshot::channel::<bool>();
             {
                 let mut slot = state
@@ -425,6 +525,7 @@ async fn run_loop(
             if !approved || state.stopped() {
                 return Err("__stopped__".to_string());
             }
+            input_block.engage();
         }
 
         if state.stopped() {
@@ -460,6 +561,7 @@ async fn run_loop(
         }
     }
 
+    input_block.disengage();
     emit_status(
         app,
         "done",

@@ -107,3 +107,4 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
   -webkit-box-orient: vertical;
 }
 .status b { color: var(--accent); font-weight: 600; }
+.hint { color: var(--text-dim); font-size: 11px; line-height: 1.4; }

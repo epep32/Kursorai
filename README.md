@@ -23,6 +23,24 @@ Palet UI hanya 4 warna: `#0F172A` (latar), `#1E293B` (panel/input),
 6. Berhenti kapan saja: tombol **Stop** atau tombol **Esc** (saat
    jendela KursorAI fokus).
 
+### Abaikan keyboard/mouse pengguna
+
+Toggle ini **mati secara bawaan**. Kalau diaktifkan, selama agen
+jalan input keyboard/mouse **fisik** diblokir lewat `BlockInput`
+(Windows) — berguna kalau keyboard sering kepencet sendiri. Input
+sintetis agen (klik/ketik dari enigo) tetap jalan.
+
+- Blokir dilepas sementara saat menunggu konfirmasi
+  **Confirm before click**, supaya kamu bisa klik Setujui/Tolak,
+  lalu dipasang lagi setelah disetujui.
+- Blokir selalu dilepas saat agen selesai, dihentikan, error, atau
+  mencapai batas 20 langkah.
+- **Peringatan:** selama blokir aktif, tombol Stop/Esc fisik tidak
+  bisa dipakai. Jalan keluar darurat: **Ctrl+Alt+Del** (sistem
+  melepas blokir), atau tunggu loop berhenti sendiri (maks. 20
+  langkah). Kalau blokir gagal dipasang, agen lanjut tanpa blokir
+  dan memberi peringatan di status.
+
 ### Confirm before click
 
 Toggle ini **aktif secara bawaan**: setiap klik / double-click /

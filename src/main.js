@@ -11,6 +11,7 @@ const els = {
   model: $("model"),
   command: $("command"),
   confirm: $("confirmBeforeClick"),
+  ignore: $("ignoreUserInput"),
   run: $("btnRun"),
   stop: $("btnStop"),
   status: $("status"),
@@ -22,7 +23,7 @@ const els = {
   close: $("btnClose"),
 };
 
-const LS = { key: "kursorai.apiKey", model: "kursorai.model", confirm: "kursorai.confirm" };
+const LS = { key: "kursorai.apiKey", model: "kursorai.model", confirm: "kursorai.confirm", ignore: "kursorai.ignoreUserInput" };
 let running = false;
 
 // --- muat + simpan pengaturan di localStorage ---
@@ -33,6 +34,11 @@ els.apiKey.addEventListener("input", () => localStorage.setItem(LS.key, els.apiK
 els.model.addEventListener("input", () => localStorage.setItem(LS.model, els.model.value.trim()));
 els.confirm.addEventListener("change", () =>
   localStorage.setItem(LS.confirm, els.confirm.checked ? "1" : "0")
+);
+// Default mati: hanya aktif kalau user pernah menyalakannya.
+els.ignore.checked = localStorage.getItem(LS.ignore) === "1";
+els.ignore.addEventListener("change", () =>
+  localStorage.setItem(LS.ignore, els.ignore.checked ? "1" : "0")
 );
 
 function setStatus(text) {
@@ -91,6 +97,7 @@ els.run.addEventListener("click", async () => {
       model,
       command,
       confirmBeforeClick: els.confirm.checked,
+      ignoreUserInput: els.ignore.checked,
     });
   } catch (err) {
     setRunning(false);
