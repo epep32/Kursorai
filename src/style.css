@@ -108,3 +108,13 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
 }
 .status b { color: var(--accent); font-weight: 600; }
 .hint { color: var(--text-dim); font-size: 11px; line-height: 1.4; }
+.funny {
+  flex: 1;
+  min-height: 56px;
+  width: 100%;
+  object-fit: cover;
+  object-position: center 28%;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--panel);
+}

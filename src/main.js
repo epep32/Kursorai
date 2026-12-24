@@ -24,6 +24,9 @@ const els = {
 };
 
 const LS = { key: "kursorai.apiKey", model: "kursorai.model", confirm: "kursorai.confirm", ignore: "kursorai.ignoreUserInput" };
+
+// GIF lucu di bawah log (base64 lokal, jalan offline).
+$("funnyGif").src = window.KURSORAI_FUNNY_GIF || "";
 let running = false;
 
 // --- muat + simpan pengaturan di localStorage ---

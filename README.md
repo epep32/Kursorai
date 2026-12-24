@@ -100,6 +100,8 @@ hanya kalau kamu benar-benar percaya perintahnya dan siap mengawasi.
   KursorAI biasa (isolasi hak Windows/UIPI).
 
 
+GIF lucu di UI (kucing pakai mouse + keyboard) di-embed sebagai base64 di `src/funny-gif.js` biar jalan offline. Sumber: https://www.pinterest.com.au/nome20/80s-party/
+
 ## Lisensi
 
 MIT © 2026 epep32 (Alvino). Lihat [LICENSE](LICENSE).
