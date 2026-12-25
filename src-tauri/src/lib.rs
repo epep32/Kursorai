@@ -6,8 +6,11 @@
 //!    dengan `responseMimeType: application/json` + `responseSchema`,
 //!    sehingga balasan selalu JSON terstruktur satu aksi.
 //! 3. Eksekusi aksi (enigo): click / double_click / right_click /
-//!    type / press_enter / done.
-//! 4. Ulangi sampai Gemini bilang `done`, langkah habis, atau user
+//!    type / press_enter / press_key (windows/escape/tab) / done.
+//!    Membuka aplikasi diutamakan lewat pencarian Windows
+//!    (tombol Windows -> ketik nama -> Enter), bukan klik ikon.
+//! 4. Ulangi sampai Gemini bilang `done`, langkah habis, aksi identik
+//!    diulang 3 kali berturut-turut (rem anti-loop), atau user
 //!    menekan Stop / Esc.
 //!
 //! Keamanan:
@@ -165,6 +168,8 @@ struct AgentAction {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
     reason: Option<String>,
 }
 
@@ -182,9 +187,27 @@ impl AgentAction {
             ),
             "type" => format!("mengetik \"{}\"", self.text.clone().unwrap_or_default()),
             "press_enter" => "menekan Enter".to_string(),
+            "press_key" => format!(
+                "menekan tombol {}",
+                self.key.clone().unwrap_or_default()
+            ),
             "done" => "selesai".to_string(),
             other => other.to_string(),
         }
+    }
+    /// Tanda tangan aksi untuk rem anti-loop: aksi yang sama persis
+    /// (klik di titik yang sama, teks yang sama, tombol yang sama)
+    /// yang diulang berturut-turut biasanya tanda model tidak sadar
+    /// tugasnya sudah selesai atau macet.
+    fn signature(&self) -> String {
+        format!(
+            "{}|{:.2}|{:.2}|{}|{}",
+            self.action,
+            self.x.unwrap_or(0.5),
+            self.y.unwrap_or(0.5),
+            self.text.clone().unwrap_or_default(),
+            self.key.clone().unwrap_or_default()
+        )
     }
 }
 
@@ -276,6 +299,26 @@ fn perform_action(action: &AgentAction, screen: (u32, u32, i32, i32)) -> Result<
                 .key(Key::Return, Direction::Click)
                 .map_err(|e| format!("gagal menekan Enter: {e}"))?;
         }
+        "press_key" => {
+            // Daftar putih kecil saja: tombol Windows membuka pencarian
+            // aplikasi (jalur paling akurat buat membuka aplikasi,
+            // tidak bergantung membaca ikon kecil), Escape dan Tab
+            // untuk navigasi dasar.
+            let key = match action.key.as_deref() {
+                Some("windows") => Key::Meta,
+                Some("escape") => Key::Escape,
+                Some("tab") => Key::Tab,
+                other => {
+                    return Err(format!(
+                        "tombol tidak dikenal dari Gemini: {}",
+                        other.unwrap_or("(kosong)")
+                    ))
+                }
+            };
+            enigo
+                .key(key, Direction::Click)
+                .map_err(|e| format!("gagal menekan tombol: {e}"))?;
+        }
         "done" => {}
         other => return Err(format!("aksi tidak dikenal dari Gemini: {other}")),
     }
@@ -290,15 +333,19 @@ fn action_schema() -> Value {
         "properties": {
             "action": {
                 "type": "STRING",
-                "enum": ["click", "double_click", "right_click", "type", "press_enter", "done"]
+                "enum": ["click", "double_click", "right_click", "type", "press_enter", "press_key", "done"]
             },
             "x": { "type": "NUMBER" },
             "y": { "type": "NUMBER" },
             "text": { "type": "STRING" },
+            "key": {
+                "type": "STRING",
+                "enum": ["windows", "escape", "tab"]
+            },
             "reason": { "type": "STRING" }
         },
         "required": ["action", "reason"],
-        "propertyOrdering": ["action", "x", "y", "text", "reason"]
+        "propertyOrdering": ["action", "x", "y", "text", "key", "reason"]
     })
 }
 
@@ -323,11 +370,19 @@ async fn ask_gemini(
          Perintah pengguna: \"{command}\"\n\
          Ini langkah {step} dari maksimal {MAX_STEPS}.\n\
          Riwayat aksi sebelumnya:\n{history_text}\n\n\
-         Tentukan SATU aksi berikutnya yang paling tepat:\n\
+         PERTAMA, periksa apakah perintah SUDAH selesai di screenshot ini. \
+         Kalau aplikasi/jendela/teks yang diminta sudah terlihat, langsung jawab done. \
+         Jangan membuka aplikasi yang jendelanya sudah terbuka, dan jangan mengulang \
+         aksi dari riwayat kalau hasilnya sudah terlihat di layar.\n\
+         Kalau belum selesai, tentukan SATU aksi berikutnya yang paling tepat:\n\
          - click / double_click / right_click: isi x dan y sebagai desimal 0.0 sampai 1.0 \
          (0,0 = pojok kiri atas layar, 1,1 = pojok kanan bawah), arahkan ke tengah elemen target.\n\
          - type: isi text dengan teks yang harus diketik di kolom yang sedang fokus.\n\
          - press_enter: tekan tombol Enter.\n\
+         - press_key: isi key dengan windows, escape, atau tab. Untuk MEMBUKA aplikasi, \
+         utamakan jalur pencarian Windows daripada mengklik ikon desktop/taskbar: \
+         press_key windows, lalu type nama aplikasinya, lalu press_enter, \
+         lalu periksa screenshot berikutnya dan jawab done kalau aplikasinya sudah terbuka.\n\
          - done: perintah sudah selesai, atau tidak bisa dilanjutkan dengan aman.\n\
          Isi reason singkat dalam bahasa Indonesia. Jangan mengklik hal berbahaya, \
          jangan menghapus file, dan jangan menyetujui pembayaran/izin apa pun."
@@ -507,6 +562,9 @@ async fn run_loop(
         .build()
         .map_err(|e| format!("gagal menyiapkan klien HTTP: {e}"))?;
     let mut history: Vec<String> = Vec::new();
+    // Rem anti-loop: hitung aksi identik berturut-turut.
+    let mut last_signature = String::new();
+    let mut repeat_count: u32 = 0;
 
     for step in 1..=MAX_STEPS {
         if state.stopped() {
@@ -543,6 +601,32 @@ async fn run_loop(
                 app,
                 "done",
                 format!("selesai di langkah {step}. {reason}"),
+            );
+            return Ok(());
+        }
+
+        // Rem anti-loop: aksi identik ketiga berturut-turut tidak
+        // dijalankan. Model lite kadang mengklik ikon yang sama lagi
+        // padahal aplikasinya sudah terbuka; berhenti di sini
+        // menghemat token dan mencegah klik berulang tanpa henti.
+        let signature = action.signature();
+        if signature == last_signature {
+            repeat_count += 1;
+        } else {
+            last_signature = signature;
+            repeat_count = 1;
+        }
+        if repeat_count >= 3 {
+            input_block.disengage();
+            emit_status(
+                app,
+                "done",
+                format!(
+                    "berhenti di langkah {step}: aksi yang sama ({}) diulang 3 kali, \
+                     kemungkinan tugas sudah selesai atau model macet. \
+                     Periksa layar, lalu jalankan lagi kalau belum beres.",
+                    action.describe()
+                ),
             );
             return Ok(());
         }
@@ -588,6 +672,7 @@ async fn run_loop(
             x: action.x,
             y: action.y,
             text: action.text.clone(),
+            key: action.key.clone(),
             reason: action.reason.clone(),
         };
         tauri::async_runtime::spawn_blocking(move || {

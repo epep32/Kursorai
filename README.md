@@ -58,11 +58,19 @@ hanya kalau kamu benar-benar percaya perintahnya dan siap mengawasi.
 - Balasan dipaksa JSON terstruktur lewat
   `generationConfig.responseMimeType: "application/json"` +
   `responseSchema`: `action` (`click`, `double_click`, `right_click`,
-  `type`, `press_enter`, `done`), koordinat desimal `x`/`y`
-  (0.0–1.0), `text`, dan `reason` singkat. Riwayat 8 aksi terakhir
-  ikut dikirim supaya Gemini tidak mengulang langkah yang sama.
+  `type`, `press_enter`, `press_key`, `done`), koordinat desimal
+  `x`/`y` (0.0–1.0), `text`, `key` (`windows`/`escape`/`tab`), dan
+  `reason` singkat. Riwayat 8 aksi terakhir ikut dikirim supaya
+  Gemini tidak mengulang langkah yang sama.
+- Membuka aplikasi diutamakan lewat pencarian Windows (tombol
+  Windows → ketik nama aplikasi → Enter), bukan mengklik ikon
+  desktop/taskbar yang gampang salah baca. Prompt juga menyuruh
+  Gemini memeriksa dulu apakah perintah sudah selesai di screenshot
+  sebelum bertindak, dan loop berhenti sendiri kalau aksi yang sama
+  persis diulang 3 kali berturut-turut (rem anti-loop, hemat token).
 - Aksi dieksekusi crate `enigo` (gerak kursor, klik kiri/kanan,
-  ketik teks, Enter). Ada jeda 0,9 detik antar aksi.
+  ketik teks, Enter, tombol Windows/Escape/Tab). Ada jeda 0,9 detik
+  antar aksi.
 - Kalau Gemini sibuk sesaat (HTTP 429/500/503, mis. "model
   experiencing high demand"), permintaan dicoba lagi otomatis
   maks. 4 percobaan dengan jeda 2/5/10 detik. Tombol Stop tetap
