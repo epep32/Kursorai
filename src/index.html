@@ -36,7 +36,7 @@
 
   <label class="field">
     <span>Perintah</span>
-    <textarea id="command" rows="2" placeholder="contoh: buka Notepad lalu ketik halo dunia"></textarea>
+    <textarea id="command" rows="2" placeholder="contoh: buka youtube.com di Arus, atau buka Notepad lalu ketik halo dunia"></textarea>
   </label>
 
   <section class="row">
@@ -57,7 +57,7 @@
       <span>Abaikan keyboard/mouse pengguna</span>
     </label>
   </section>
-  <p class="hint">Selama blokir aktif, Stop/Esc fisik tidak bisa dipakai. Darurat: Ctrl+Alt+Del. Blokir dilepas saat konfirmasi klik &amp; saat agen berhenti.</p>
+  <p class="hint">Windows: selama blokir aktif, Stop/Esc fisik tidak bisa dipakai. Darurat: Ctrl+Alt+Del. Blokir dilepas saat konfirmasi &amp; saat agen berhenti. Linux: toggle ini tidak memblokir input fisik (BlockInput hanya ada di Windows).</p>
 
   <section id="confirmBox" class="confirm hidden" role="alertdialog" aria-live="polite">
     <p id="confirmText">Gemini mau klik. Setujui?</p>
@@ -71,6 +71,11 @@
   <p id="status" class="status" aria-live="polite">siap. isi API key, tulis perintah, lalu Jalankan. Esc = berhenti.</p>
 
   <img id="funnyGif" class="funny" alt="kucing lucu lagi pakai mouse dan keyboard" />
+
+  <footer class="ecosystem">
+    bagian dari ekosistem Arus. — ArusinOS · Arus Browser · KursorAI
+    <a id="ecosystemLink" href="https://epep32.github.io/ArusinOS/">epep32.github.io/ArusinOS</a>
+  </footer>
 </main>
 <script src="funny-gif.js"></script>
 <script src="main.js"></script>

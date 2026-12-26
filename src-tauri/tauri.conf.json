@@ -31,11 +31,13 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
-    "longDescription": "KursorAI adalah floating bar ringan (Tauri v2 + Rust). Tulis perintah, Gemini membaca screenshot layar, lalu menggerakkan kursor, mengklik, dan mengetik. Ada toggle konfirmasi sebelum klik dan tombol Stop / Esc untuk berhenti seketika.",
+    "longDescription": "KursorAI adalah floating bar ringan (Tauri v2 + Rust) untuk Windows dan Linux/ArusinOS, bagian dari ekosistem Arus. Tulis perintah, Gemini membaca screenshot layar, lalu menggerakkan kursor, mengklik, mengetik, dan membuka situs di Arus Browser. Ada toggle konfirmasi sebelum klik dan tombol Stop / Esc untuk berhenti seketika.",
     "publisher": "epep32",
     "shortDescription": "Agen desktop: Gemini melihat layar lalu klik & mengetik untukmu.",
     "targets": [
-      "nsis"
+      "nsis",
+      "deb",
+      "appimage"
     ],
     "windows": {
       "nsis": {
@@ -47,6 +49,18 @@
       },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0t64",
+          "libpipewire-0.3-0t64",
+          "libxcb-randr0",
+          "libxkbcommon0",
+          "libgbm1"
+        ]
       }
     }
   },

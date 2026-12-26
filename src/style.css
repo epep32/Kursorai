@@ -118,3 +118,11 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
   border-radius: 10px;
   background: var(--panel);
 }
+.ecosystem {
+  color: var(--text-dim);
+  font-size: 10.5px;
+  line-height: 1.4;
+  text-align: center;
+}
+.ecosystem a { color: var(--accent); text-decoration: none; }
+.ecosystem a:hover { text-decoration: underline; }

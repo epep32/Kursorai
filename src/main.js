@@ -1,5 +1,6 @@
 // KursorAI frontend — vanilla JS, tanpa framework.
-// Command Rust: start_agent, stop_agent, confirm_action, minimize_window, close_window.
+// Command Rust: start_agent, stop_agent, confirm_action, open_link,
+// minimize_window, close_window.
 // Event Rust: "kursorai-status", "kursorai-confirm".
 
 // GIF lucu di bawah log (base64 lokal, jalan offline).
@@ -26,6 +27,7 @@ const els = {
   reject: $("btnReject"),
   min: $("btnMin"),
   close: $("btnClose"),
+  ecosystemLink: $("ecosystemLink"),
 };
 
 const LS = { key: "kursorai.apiKey", model: "kursorai.model", confirm: "kursorai.confirm", ignore: "kursorai.ignoreUserInput" };
@@ -67,12 +69,19 @@ listen("kursorai-status", (e) => {
 
 listen("kursorai-confirm", (e) => {
   const p = e.payload || {};
-  const where =
-    typeof p.x === "number" && typeof p.y === "number"
-      ? ` di (${p.x.toFixed(2)}, ${p.y.toFixed(2)})`
-      : "";
-  els.confirmText.textContent =
-    `Langkah ${p.step}: Gemini mau ${p.action}${where}. ${p.reason || ""} Setujui?`;
+  if (p.action === "open_arus") {
+    els.confirmText.textContent =
+      `Langkah ${p.step}: Gemini mau membuka ${p.url || ""} di Arus Browser. ${p.reason || ""} Setujui?`;
+    els.approve.textContent = "Setujui buka";
+  } else {
+    const where =
+      typeof p.x === "number" && typeof p.y === "number"
+        ? ` di (${p.x.toFixed(2)}, ${p.y.toFixed(2)})`
+        : "";
+    els.confirmText.textContent =
+      `Langkah ${p.step}: Gemini mau ${p.action}${where}. ${p.reason || ""} Setujui?`;
+    els.approve.textContent = "Setujui klik";
+  }
   els.confirmBox.classList.remove("hidden");
   els.approve.focus();
 });
@@ -133,6 +142,17 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-// --- tombol jendela custom (frame Windows dimatikan) ---
+// --- tombol jendela custom (frame bawaan OS dimatikan) ---
 els.min.addEventListener("click", () => invoke("minimize_window").catch(() => {}));
 els.close.addEventListener("click", () => invoke("close_window").catch(() => {}));
+
+// --- tautan ekosistem Arus: buka di browser default lewat Rust,
+// jangan navigasi webview aplikasi ini sendiri ---
+els.ecosystemLink.addEventListener("click", async (e) => {
+  e.preventDefault();
+  try {
+    await invoke("open_link", { url: els.ecosystemLink.href });
+  } catch (err) {
+    setStatus("gagal membuka tautan ekosistem: " + err);
+  }
+});

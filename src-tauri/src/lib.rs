@@ -1,29 +1,42 @@
-//! KursorAI — agen desktop Windows ringan (Tauri v2 + Rust).
+//! KursorAI — agen desktop ringan untuk Windows dan Linux/ArusinOS
+//! (Tauri v2 + Rust). Bagian dari ekosistem Arus:
+//! ArusinOS · Arus Browser · KursorAI.
 //!
 //! Alur loop (maks 20 langkah):
 //! 1. Screenshot monitor utama (xcap) -> JPEG base64.
 //! 2. Kirim ke Gemini `generateContent` (reqwest, header `x-goog-api-key`)
 //!    dengan `responseMimeType: application/json` + `responseSchema`,
-//!    sehingga balasan selalu JSON terstruktur satu aksi.
+//!    sehingga balasan selalu JSON terstruktur satu aksi. Prompt
+//!    disesuaikan per-OS (`cfg!(windows)`): di Windows membuka aplikasi
+//!    lewat pencarian Windows, di Linux lewat start menu/taskbar
+//!    ArusinOS (tombol Super = `press_key` "windows").
 //! 3. Eksekusi aksi (enigo): click / double_click / right_click /
-//!    type / press_enter / press_key (windows/escape/tab) / done.
-//!    Membuka aplikasi diutamakan lewat pencarian Windows
-//!    (tombol Windows -> ketik nama -> Enter), bukan klik ikon.
+//!    type / press_enter / press_key (windows/escape/tab) /
+//!    open_arus / done. Membuka aplikasi diutamakan lewat pencarian /
+//!    start menu, bukan klik ikon. Membuka situs diutamakan lewat
+//!    `open_arus`: spawn binary Arus Browser dengan URL sebagai
+//!    argumen (cari di env `ARUS_BIN`, lalu PATH, lalu lokasi install
+//!    umum di Windows); kalau Arus tidak ketemu, fallback membuka URL
+//!    di browser default (xdg-open / cmd start) dan log menyebut
+//!    jujur jalur mana yang dipakai. URL hanya http/https.
 //! 4. Ulangi sampai Gemini bilang `done`, langkah habis, aksi identik
 //!    diulang 3 kali berturut-turut (rem anti-loop), atau user
 //!    menekan Stop / Esc.
 //!
 //! Keamanan:
 //! - `stop` (AtomicBool) dicek sebelum & sesudah request dan sebelum aksi.
-//! - Toggle "Confirm before click": klik menunggu persetujuan user di UI;
-//!   ditolak = loop berhenti.
-//! - Toggle "Abaikan keyboard/mouse pengguna": selama loop jalan, input
-//!   fisik diblokir via `BlockInput` (user32) supaya keyboard yang
-//!   kepencet sendiri tidak mengganggu; input sintetis enigo tetap jalan.
-//!   Blokir dilepas sementara saat menunggu konfirmasi klik, dan selalu
-//!   dilepas di semua jalan keluar (RAII guard `Drop`). Selama blokir
-//!   aktif Stop/Esc fisik tidak bisa dipakai; jalan keluar darurat
-//!   Ctrl+Alt+Del (sistem melepas blokir) dan batas 20 langkah.
+//! - Toggle "Confirm before click": klik dan `open_arus` menunggu
+//!   persetujuan user di UI; ditolak = loop berhenti.
+//! - Toggle "Abaikan keyboard/mouse pengguna" (Windows saja): selama
+//!   loop jalan, input fisik diblokir via `BlockInput` (user32) supaya
+//!   keyboard yang kepencet sendiri tidak mengganggu; input sintetis
+//!   enigo tetap jalan. Blokir dilepas sementara saat menunggu
+//!   konfirmasi, dan selalu dilepas di semua jalan keluar (RAII guard
+//!   `Drop`). Selama blokir aktif Stop/Esc fisik tidak bisa dipakai;
+//!   jalan keluar darurat Ctrl+Alt+Del (sistem melepas blokir) dan
+//!   batas 20 langkah. Di Linux toggle ini TIDAK memblokir apa pun
+//!   (tidak ada padanan BlockInput yang aman tanpa hak root); agen
+//!   memberi tahu lewat log dan lanjut tanpa blokir.
 //! - API key tidak pernah ditulis ke log / pesan error.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,17 +116,35 @@ fn block_input(_block: bool) -> bool {
 struct InputBlock {
     enabled: bool,
     active: bool,
+    /// Catatan "tidak memblokir di Linux" cukup sekali per loop,
+    /// bukan tiap engage ulang setelah konfirmasi.
+    noted_no_block: bool,
     app: AppHandle,
 }
 
 impl InputBlock {
     fn new(enabled: bool, app: AppHandle) -> Self {
-        Self { enabled, active: false, app }
+        Self { enabled, active: false, noted_no_block: false, app }
     }
 
     /// Pasang blokir. Gagal = peringatan di log, loop lanjut tanpa blokir.
+    /// Di Linux blokir fisik memang tidak tersedia (BlockInput itu
+    /// Windows-only), jadi log-nya bilang apa adanya, bukan "gagal".
     fn engage(&mut self) {
         if !self.enabled || self.active {
+            return;
+        }
+        if cfg!(not(windows)) {
+            if !self.noted_no_block {
+                self.noted_no_block = true;
+                emit_status(
+                    &self.app,
+                    "running",
+                    "catatan: toggle abaikan-input tidak memblokir keyboard/mouse fisik \
+                     di Linux (BlockInput hanya ada di Windows), lanjut tanpa blokir."
+                        .to_string(),
+                );
+            }
             return;
         }
         if block_input(true) {
@@ -121,7 +152,7 @@ impl InputBlock {
             emit_status(
                 &self.app,
                 "running",
-                "input keyboard/mouse fisik diblokir selama agen jalan.                  Darurat: Ctrl+Alt+Del."
+                "input keyboard/mouse fisik diblokir selama agen jalan. Darurat: Ctrl+Alt+Del."
                     .to_string(),
             );
         } else {
@@ -158,7 +189,7 @@ impl Drop for InputBlock {
 
 // ---------------------------------------------------------------- aksi
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct AgentAction {
     action: String,
     #[serde(default)]
@@ -169,6 +200,9 @@ struct AgentAction {
     text: Option<String>,
     #[serde(default)]
     key: Option<String>,
+    /// Khusus aksi `open_arus`: URL situs yang dibuka di Arus Browser.
+    #[serde(default)]
+    url: Option<String>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -176,6 +210,11 @@ struct AgentAction {
 impl AgentAction {
     fn is_click(&self) -> bool {
         matches!(self.action.as_str(), "click" | "double_click" | "right_click")
+    }
+    /// Aksi yang menunggu persetujuan user kalau toggle
+    /// "Confirm before click" aktif: klik dan membuka situs di Arus.
+    fn needs_confirm(&self) -> bool {
+        self.is_click() || self.action == "open_arus"
     }
     fn describe(&self) -> String {
         match self.action.as_str() {
@@ -191,6 +230,10 @@ impl AgentAction {
                 "menekan tombol {}",
                 self.key.clone().unwrap_or_default()
             ),
+            "open_arus" => format!(
+                "membuka {} di Arus Browser",
+                self.url.clone().unwrap_or_default()
+            ),
             "done" => "selesai".to_string(),
             other => other.to_string(),
         }
@@ -201,14 +244,142 @@ impl AgentAction {
     /// tugasnya sudah selesai atau macet.
     fn signature(&self) -> String {
         format!(
-            "{}|{:.2}|{:.2}|{}|{}",
+            "{}|{:.2}|{:.2}|{}|{}|{}",
             self.action,
             self.x.unwrap_or(0.5),
             self.y.unwrap_or(0.5),
             self.text.clone().unwrap_or_default(),
-            self.key.clone().unwrap_or_default()
+            self.key.clone().unwrap_or_default(),
+            self.url.clone().unwrap_or_default()
         )
     }
+}
+
+// ------------------------------------------------------- jembatan Arus
+
+/// Validasi URL untuk `open_arus` / tautan ekosistem: hanya http/https,
+/// tanpa spasi/karakter kontrol, host tidak kosong. Ini pagar supaya
+/// balasan model tidak bisa menyuruh membuka skema lain (file:, dll)
+/// atau menyelipkan argumen tambahan ke proses yang di-spawn.
+fn validate_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| format!("URL ditolak, hanya http/https yang boleh: {url}"))?;
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("URL ditolak, mengandung spasi/karakter kontrol: {url}"));
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err(format!("URL ditolak, host kosong: {url}"));
+    }
+    Ok(url.to_string())
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return path
+            .metadata()
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Cari binary Arus Browser, urutan:
+/// 1. env `ARUS_BIN` (path lengkap, kalau diset dan file-nya ada),
+/// 2. PATH: Linux `arus`/`Arus`/`arus-browser`,
+///    Windows `Arus.exe`/`arus.exe`,
+/// 3. Windows: lokasi install umum `%LOCALAPPDATA%\Arus\Arus.exe`
+///    dan `%ProgramFiles%\Arus\Arus.exe`.
+fn find_arus_binary() -> Option<std::path::PathBuf> {
+    if let Ok(custom) = std::env::var("ARUS_BIN") {
+        let candidate = std::path::PathBuf::from(custom.trim());
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    let names: &[&str] = if cfg!(windows) {
+        &["Arus.exe", "arus.exe"]
+    } else {
+        &["arus", "Arus", "arus-browser"]
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let candidate = dir.join(name);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    if cfg!(windows) {
+        for var in ["LOCALAPPDATA", "ProgramFiles"] {
+            if let Ok(base) = std::env::var(var) {
+                let candidate = std::path::PathBuf::from(base).join("Arus").join("Arus.exe");
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Buka URL di browser default sistem. Dipakai sebagai fallback
+/// `open_arus` dan untuk tautan ekosistem di footer UI.
+fn open_in_default_browser(url: &str) -> Result<(), String> {
+    let url = validate_url(url)?;
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", &url]);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&url);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("gagal membuka browser default untuk {url}: {e}"))?;
+    Ok(())
+}
+
+/// Aksi `open_arus`: spawn Arus Browser dengan URL sebagai argumen.
+/// Kalau Arus tidak ketemu, fallback ke browser default. Mengembalikan
+/// catatan jujur jalur mana yang dipakai, untuk ditampilkan di log.
+fn open_arus(raw_url: &str) -> Result<String, String> {
+    let url = validate_url(raw_url)?;
+    if let Some(bin) = find_arus_binary() {
+        std::process::Command::new(&bin)
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("gagal menjalankan Arus ({}): {e}", bin.display()))?;
+        return Ok(format!("dibuka di Arus Browser ({})", bin.display()));
+    }
+    open_in_default_browser(&url)?;
+    Ok(
+        "Arus Browser tidak ketemu (cek env ARUS_BIN / PATH), \
+         URL dibuka di browser default"
+            .to_string(),
+    )
 }
 
 /// Screenshot monitor utama -> (jpeg_base64, lebar_px, tinggi_px, asal_x, asal_y).
@@ -248,8 +419,27 @@ fn capture_screen() -> Result<(String, u32, u32, i32, i32), String> {
     Ok((STANDARD.encode(&jpeg), w, h, origin_x, origin_y))
 }
 
-/// Eksekusi satu aksi mouse/keyboard. Jalan di thread blocking.
-fn perform_action(action: &AgentAction, screen: (u32, u32, i32, i32)) -> Result<(), String> {
+/// Eksekusi satu aksi. Jalan di thread blocking. Mengembalikan
+/// catatan tambahan untuk log kalau ada (mis. jalur `open_arus`).
+fn perform_action(
+    action: &AgentAction,
+    screen: (u32, u32, i32, i32),
+) -> Result<Option<String>, String> {
+    // Aksi yang tidak butuh kursor/keyboard ditangani sebelum enigo
+    // disiapkan, supaya tetap jalan walau kontrol input lagi bermasalah
+    // (mis. sesi Wayland yang membatasi injeksi input).
+    match action.action.as_str() {
+        "open_arus" => {
+            let url = action
+                .url
+                .as_deref()
+                .ok_or_else(|| "aksi open_arus tanpa url dari Gemini".to_string())?;
+            return open_arus(url).map(Some);
+        }
+        "done" => return Ok(None),
+        _ => {}
+    }
+
     let (w, h, origin_x, origin_y) = screen;
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| format!("gagal menyiapkan kontrol kursor/keyboard: {e}"))?;
@@ -300,10 +490,12 @@ fn perform_action(action: &AgentAction, screen: (u32, u32, i32, i32)) -> Result<
                 .map_err(|e| format!("gagal menekan Enter: {e}"))?;
         }
         "press_key" => {
-            // Daftar putih kecil saja: tombol Windows membuka pencarian
-            // aplikasi (jalur paling akurat buat membuka aplikasi,
-            // tidak bergantung membaca ikon kecil), Escape dan Tab
-            // untuk navigasi dasar.
+            // Daftar putih kecil saja: "windows" = tombol Windows di
+            // Windows (membuka pencarian aplikasi) / tombol Super di
+            // Linux (membuka start menu ArusinOS) — enigo Key::Meta
+            // memetakan keduanya. Jalur paling akurat buat membuka
+            // aplikasi, tidak bergantung membaca ikon kecil. Escape
+            // dan Tab untuk navigasi dasar.
             let key = match action.key.as_deref() {
                 Some("windows") => Key::Meta,
                 Some("escape") => Key::Escape,
@@ -319,10 +511,9 @@ fn perform_action(action: &AgentAction, screen: (u32, u32, i32, i32)) -> Result<
                 .key(key, Direction::Click)
                 .map_err(|e| format!("gagal menekan tombol: {e}"))?;
         }
-        "done" => {}
         other => return Err(format!("aksi tidak dikenal dari Gemini: {other}")),
     }
-    Ok(())
+    Ok(None)
 }
 
 // ---------------------------------------------------------------- gemini
@@ -333,7 +524,7 @@ fn action_schema() -> Value {
         "properties": {
             "action": {
                 "type": "STRING",
-                "enum": ["click", "double_click", "right_click", "type", "press_enter", "press_key", "done"]
+                "enum": ["click", "double_click", "right_click", "type", "press_enter", "press_key", "open_arus", "done"]
             },
             "x": { "type": "NUMBER" },
             "y": { "type": "NUMBER" },
@@ -342,10 +533,11 @@ fn action_schema() -> Value {
                 "type": "STRING",
                 "enum": ["windows", "escape", "tab"]
             },
+            "url": { "type": "STRING" },
             "reason": { "type": "STRING" }
         },
         "required": ["action", "reason"],
-        "propertyOrdering": ["action", "x", "y", "text", "key", "reason"]
+        "propertyOrdering": ["action", "x", "y", "text", "key", "url", "reason"]
     })
 }
 
@@ -365,24 +557,49 @@ async fn ask_gemini(
     } else {
         history.join("\n")
     };
+    // Prompt disesuaikan per-OS: nama sistem + cara membuka aplikasi.
+    // Di Linux, press_key "windows" = tombol Super yang membuka
+    // start menu ArusinOS; membuka situs selalu lewat open_arus.
+    let (os_name, open_app_hint) = if cfg!(windows) {
+        (
+            "Windows",
+            "Untuk MEMBUKA aplikasi, utamakan jalur pencarian Windows daripada \
+             mengklik ikon desktop/taskbar: press_key windows, lalu type nama \
+             aplikasinya, lalu press_enter, lalu periksa screenshot berikutnya \
+             dan jawab done kalau aplikasinya sudah terbuka.",
+        )
+    } else {
+        (
+            "Linux (ArusinOS atau distro Linux lain)",
+            "Untuk MEMBUKA aplikasi, utamakan start menu ArusinOS daripada \
+             mengklik ikon kecil di taskbar/desktop: press_key windows (itu \
+             tombol Super, membuka start menu), lalu type nama aplikasinya, \
+             lalu press_enter, lalu periksa screenshot berikutnya dan jawab \
+             done kalau aplikasinya sudah terbuka. Mengklik ikon taskbar/start \
+             menu hanya kalau ikonnya terlihat jelas.",
+        )
+    };
     let prompt = format!(
-        "Kamu adalah agen yang mengendalikan komputer Windows lewat screenshot ini.\n\
+        "Kamu adalah agen yang mengendalikan komputer {os_name} lewat screenshot ini. \
+         Kamu bagian dari ekosistem Arus (ArusinOS, Arus Browser, KursorAI).\n\
          Perintah pengguna: \"{command}\"\n\
          Ini langkah {step} dari maksimal {MAX_STEPS}.\n\
          Riwayat aksi sebelumnya:\n{history_text}\n\n\
          PERTAMA, periksa apakah perintah SUDAH selesai di screenshot ini. \
-         Kalau aplikasi/jendela/teks yang diminta sudah terlihat, langsung jawab done. \
+         Kalau aplikasi/jendela/teks/situs yang diminta sudah terlihat, langsung jawab done. \
          Jangan membuka aplikasi yang jendelanya sudah terbuka, dan jangan mengulang \
          aksi dari riwayat kalau hasilnya sudah terlihat di layar.\n\
          Kalau belum selesai, tentukan SATU aksi berikutnya yang paling tepat:\n\
+         - open_arus: untuk MEMBUKA SITUS / halaman web, SELALU utamakan aksi ini \
+         daripada mengklik ikon browser atau mengetik alamat manual. Isi url dengan \
+         alamat lengkap http/https (mis. https://www.youtube.com). Situs akan dibuka \
+         di Arus Browser. Setelah itu periksa screenshot berikutnya; jangan mengulang \
+         open_arus dengan url yang sama kalau halamannya sudah terbuka.\n\
          - click / double_click / right_click: isi x dan y sebagai desimal 0.0 sampai 1.0 \
          (0,0 = pojok kiri atas layar, 1,1 = pojok kanan bawah), arahkan ke tengah elemen target.\n\
          - type: isi text dengan teks yang harus diketik di kolom yang sedang fokus.\n\
          - press_enter: tekan tombol Enter.\n\
-         - press_key: isi key dengan windows, escape, atau tab. Untuk MEMBUKA aplikasi, \
-         utamakan jalur pencarian Windows daripada mengklik ikon desktop/taskbar: \
-         press_key windows, lalu type nama aplikasinya, lalu press_enter, \
-         lalu periksa screenshot berikutnya dan jawab done kalau aplikasinya sudah terbuka.\n\
+         - press_key: isi key dengan windows, escape, atau tab. {open_app_hint}\n\
          - done: perintah sudah selesai, atau tidak bisa dilanjutkan dengan aman.\n\
          Isi reason singkat dalam bahasa Indonesia. Jangan mengklik hal berbahaya, \
          jangan menghapus file, dan jangan menyetujui pembayaran/izin apa pun."
@@ -631,7 +848,7 @@ async fn run_loop(
             return Ok(());
         }
 
-        if confirm_before_click && action.is_click() {
+        if confirm_before_click && action.needs_confirm() {
             // Lepas blokir supaya user bisa klik Setujui/Tolak.
             input_block.disengage();
             let (tx, rx) = oneshot::channel::<bool>();
@@ -649,13 +866,14 @@ async fn run_loop(
                     "action": action.action,
                     "x": action.x,
                     "y": action.y,
+                    "url": action.url,
                     "reason": reason,
                 }),
             );
             emit_status(
                 app,
                 "running",
-                format!("menunggu persetujuan klik langkah {step}…"),
+                format!("menunggu persetujuan aksi langkah {step}…"),
             );
             let approved = rx.await.unwrap_or(false);
             if !approved || state.stopped() {
@@ -667,19 +885,21 @@ async fn run_loop(
         if state.stopped() {
             return Err("__stopped__".to_string());
         }
-        let action_for_thread = AgentAction {
-            action: action.action.clone(),
-            x: action.x,
-            y: action.y,
-            text: action.text.clone(),
-            key: action.key.clone(),
-            reason: action.reason.clone(),
-        };
-        tauri::async_runtime::spawn_blocking(move || {
+        let action_for_thread = action.clone();
+        let note = tauri::async_runtime::spawn_blocking(move || {
             perform_action(&action_for_thread, (w, h, ox, oy))
         })
         .await
         .map_err(|e| format!("thread aksi gagal: {e}"))??;
+        // Catatan jujur dari eksekusi (mis. open_arus jatuh ke browser
+        // default karena Arus tidak ketemu) tampil di log status.
+        if let Some(note) = note {
+            emit_status(
+                app,
+                "running",
+                format!("langkah {step}/{MAX_STEPS}: {note}."),
+            );
+        }
 
         history.push(format!("langkah {step}: {}", action.describe()));
         if history.len() > 8 {
@@ -722,6 +942,13 @@ fn confirm_action(state: State<'_, AgentState>, approved: bool) {
     state.resolve_confirm(approved);
 }
 
+/// Buka tautan (footer ekosistem) di browser default. URL tetap
+/// divalidasi http/https, sama seperti `open_arus`.
+#[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    open_in_default_browser(&url)
+}
+
 #[tauri::command]
 fn minimize_window(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -745,6 +972,7 @@ pub fn run() {
             start_agent,
             stop_agent,
             confirm_action,
+            open_link,
             minimize_window,
             close_window
         ])
